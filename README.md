@@ -137,7 +137,17 @@ throw-away key. It requires the loaded firewall to equal the reviewed listing
 in `tests/expected-ruleset.txt` exactly, the WireGuard socket to be UDP/443,
 and PID 1 to settle as UID/GID 65534 with zero capabilities. It sends no
 traffic: forwarding and NAT are proven by the exact ruleset, not exercised.
-`audit-host.sh` makes the same exact comparison against the live container.
+`audit-host.sh` makes the same exact comparison against the live container,
+and also compares Docker's embedded-DNS NAT table in the namespace with a
+reviewed listing.
+
+The reviewed listing is `nft list` output in the pinned nftables version's
+format. Refreshing the nftables pin or editing `container/vpn.nft` therefore
+means regenerating `tests/expected-ruleset.txt` and reviewing the change; until
+then the boot test fails and `deploy.sh` stops before replacing the running
+container. The listing has no counters: adding `counter` statements would
+require masking them in both comparisons first. See
+[SECURITY.md](SECURITY.md#namespace-firewall).
 
 `deploy.sh` is the update path for an initialized installation. It builds the
 pinned images, runs the boot test, derives the expected WireGuard public key
@@ -200,6 +210,9 @@ Git ignores all of the following deployment state:
 Before publishing, run `./tests/static.sh` and inspect `git status --ignored`.
 The test rejects personal endpoint/location strings, mutable image tags,
 privileged or host-network containers, and accidental tracking of local state.
+Searching for the endpoint's resolved address needs DNS. When the name does not
+resolve, for example offline, the test says that this search was skipped
+instead of reporting a full pass; run it again online before publishing.
 
 The project files are dedicated to the public domain under [LICENSE](LICENSE).
 The vendored WireGuard source retains its upstream GPL-2.0 license; see

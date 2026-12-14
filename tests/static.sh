@@ -96,8 +96,9 @@ git check-ignore --quiet secrets/server.key
 git check-ignore --quiet clients/android.conf
 git check-ignore --quiet revoked/example.client.conf
 
-tracked_local_state="$(git ls-files -- config/endpoint config/public-listeners.tsv \
-    'secrets/*' 'clients/*' 'revoked/*' | grep -Ev '/[.]gitkeep$' || true)"
+tracked_local_paths="$(git ls-files -- config/endpoint config/public-listeners.tsv \
+    'secrets/*' 'clients/*' 'revoked/*')"
+tracked_local_state="$(printf '%s\n' "$tracked_local_paths" | awk '!/\/[.]gitkeep$/')"
 [ -z "$tracked_local_state" ] || {
     printf 'deployment-local endpoint, inventory, or credential is tracked:\n%s\n' \
         "$tracked_local_state" >&2
@@ -114,19 +115,39 @@ if ./scripts/render-client-endpoints.sh >/dev/null 2>&1; then
     exit 1
 fi
 
+# The endpoint's resolved IPv4 addresses must not be published either. Only
+# getent's "not found" status 2, which an offline host or an unknown name
+# produces, skips that search: initialization and deployment run this test and
+# must still work without DNS, and a name that resolves to nothing has no
+# address to leak. The skip is reported, and the final line then does not
+# claim a complete pass. Any other getent failure stops the test.
+endpoint_address_scan=complete
 if [ -f config/endpoint ]; then
     deployment_endpoint="$(sed -n '1p' config/endpoint)"
     if [ -n "$deployment_endpoint" ]; then
         must_not_match 'the local deployment endpoint appears in tracked content' \
             git grep -Fn -- "$deployment_endpoint"
-    fi
 
-    resolved_addresses="$(getent ahostsv4 "$deployment_endpoint" 2>/dev/null | \
-        awk '{ print $1 }' | LC_ALL=C sort -u || true)"
-    for resolved_address in $resolved_addresses; do
-        must_not_match 'the endpoint resolved address appears in tracked content' \
-            git grep -Fn -- "$resolved_address"
-    done
+        if resolved_hosts="$(getent ahostsv4 "$deployment_endpoint")"; then
+            resolved_addresses="$(printf '%s\n' "$resolved_hosts" | awk '{ print $1 }' | LC_ALL=C sort -u)"
+            [ -n "$resolved_addresses" ] || {
+                printf 'endpoint resolution reported success without an address\n' >&2
+                exit 1
+            }
+            for resolved_address in $resolved_addresses; do
+                must_not_match 'the endpoint resolved address appears in tracked content' \
+                    git grep -Fn -- "$resolved_address"
+            done
+        else
+            resolve_status=$?
+            [ "$resolve_status" -eq 2 ] || {
+                printf 'endpoint resolution failed with exit status %s\n' "$resolve_status" >&2
+                exit 1
+            }
+            endpoint_address_scan=skipped
+            printf 'notice: the endpoint did not resolve, so its addresses were NOT searched for in tracked content; rerun online before publishing\n' >&2
+        fi
+    fi
 fi
 
 must_not_match 'runtime fallback or environment-selected server configuration found' \
@@ -139,11 +160,15 @@ for directory in secrets secrets/peers clients revoked; do
     }
 done
 
-find secrets clients revoked -type f ! -name .gitkeep -print | while IFS= read -r secret_file; do
-    [ "$(stat -c '%a' "$secret_file")" = 600 ] || {
-        printf '%s must be mode 0600\n' "$secret_file" >&2
-        exit 1
-    }
-done
+# Captured in an assignment rather than piped, so a find error stops the test.
+loose_private_files="$(find secrets clients revoked -type f ! -name .gitkeep ! -perm 600 -print)"
+[ -z "$loose_private_files" ] || {
+    printf 'private file(s) not mode 0600:\n%s\n' "$loose_private_files" >&2
+    exit 1
+}
 
-printf 'Static and publication-safety checks passed.\n'
+if [ "$endpoint_address_scan" = complete ]; then
+    printf 'Static and publication-safety checks passed.\n'
+else
+    printf 'Static checks passed, but the publication-safety search for the endpoint'\''s resolved addresses was skipped (see the notice above).\n'
+fi

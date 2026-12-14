@@ -14,7 +14,8 @@ esac
 
 temporary_dir="$(mktemp -d "${TMPDIR:-/tmp}/mobile-wireguard-audit.XXXXXX")"
 cleanup() {
-    rm -f -- "$temporary_dir/actual" "$temporary_dir/expected" "$temporary_dir/ruleset"
+    rm -f -- "$temporary_dir/actual" "$temporary_dir/expected" "$temporary_dir/ruleset" \
+        "$temporary_dir/docker-nat" "$temporary_dir/docker-nat-expected"
     rmdir -- "$temporary_dir"
 }
 trap cleanup EXIT HUP INT TERM
@@ -92,9 +93,12 @@ container_id="$(running_container_id)"
   "$(docker image inspect --format '{{.Id}}' "$runtime_image")" ] || \
     die "the running VPN container does not use the locally pinned image"
 
-# Images built by Compose carry the project labels too, so count only the
-# containers Compose itself created (one-off and ad-hoc runs are excluded).
-project_containers="$(docker ps --all --filter label=com.docker.compose.project=mobile-wireguard --filter label=com.docker.compose.oneoff=False --format '{{.Names}}' | LC_ALL=C sort)"
+# Images built by Compose carry the project labels too, so an ad-hoc
+# "docker run" of them looks like a project container. Only Compose itself sets
+# the oneoff label, so count every container that has it with any value: the
+# service container and any "compose run" one-off, which gets the service's
+# capabilities and mount. Ad-hoc runs, such as the boot test's, are excluded.
+project_containers="$(docker ps --all --filter label=com.docker.compose.project=mobile-wireguard --filter label=com.docker.compose.oneoff --format '{{.Names}}' | LC_ALL=C sort)"
 [ "$project_containers" = mobile-wireguard ] || \
     die "the Compose project must contain exactly the VPN container: $(printf '%s' "$project_containers" | tr '\n' ' ')"
 
@@ -147,16 +151,46 @@ diff -u "$project_dir/tests/expected-ruleset.txt" "$temporary_dir/ruleset" || \
     die "the live firewall differs from the reviewed tests/expected-ruleset.txt"
 
 # Besides the two project tables, Docker keeps its own iptables-nft "ip nat"
-# table for the embedded DNS resolver of user-defined networks. Every rule in
-# it must concern 127.0.0.11, an address no tunnel peer can send to.
+# table for the embedded DNS resolver of user-defined networks: base chains
+# only on the output and postrouting hooks, and only rules that concern
+# 127.0.0.11. A tunnel peer cannot reach that address, because the kernel drops
+# a peer's packets to it as martians. The table must equal the reviewed listing
+# below exactly once the resolver's two random source ports and the packet
+# counters are masked, so any other hook, chain, rule, or verdict fails. The
+# listing is written by the host's Docker and iptables-nft and printed in the
+# pinned nftables format; if any of those changes it, review and update it here.
 [ "$(docker exec "$container_id" nft list tables | LC_ALL=C sort | tr '\n' ' ')" = 'table inet vpn_filter table ip nat table ip vpn_nat ' ] || \
     die "the VPN namespace must contain exactly the two project tables and Docker's DNS table"
 docker_nat="$(docker exec "$container_id" nft list table ip nat)"
-[ -n "$docker_nat" ] || die "could not read Docker's namespace NAT table"
-if printf '%s\n' "$docker_nat" | \
-    grep -E 'xt target|jump|dnat|snat|masquerade|redirect' | grep -Fv '127.0.0.11' | grep -q .; then
-    die "Docker's namespace NAT table contains a rule beyond the embedded DNS resolver"
-fi
+printf '%s\n' "$docker_nat" | sed \
+    -e 's/ sport [0-9][0-9]* / sport N /' \
+    -e 's/ counter packets [0-9][0-9]* bytes [0-9][0-9]* / counter packets N bytes N /' \
+    > "$temporary_dir/docker-nat"
+cat > "$temporary_dir/docker-nat-expected" <<'EOF'
+table ip nat {
+	chain DOCKER_OUTPUT {
+		ip daddr 127.0.0.11 tcp dport 53 counter packets N bytes N xt target "DNAT"
+		ip daddr 127.0.0.11 udp dport 53 counter packets N bytes N xt target "DNAT"
+	}
+
+	chain OUTPUT {
+		type nat hook output priority dstnat; policy accept;
+		ip daddr 127.0.0.11 counter packets N bytes N jump DOCKER_OUTPUT
+	}
+
+	chain DOCKER_POSTROUTING {
+		ip saddr 127.0.0.11 tcp sport N counter packets N bytes N xt target "SNAT"
+		ip saddr 127.0.0.11 udp sport N counter packets N bytes N xt target "SNAT"
+	}
+
+	chain POSTROUTING {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip daddr 127.0.0.11 counter packets N bytes N jump DOCKER_POSTROUTING
+	}
+}
+EOF
+diff -u "$temporary_dir/docker-nat-expected" "$temporary_dir/docker-nat" || \
+    die "Docker's namespace NAT table differs from the reviewed embedded-DNS listing"
 
 printf 'Host listener inventory: exact match (%s non-loopback socket(s)).\n' \
     "$(wc -l < "$temporary_dir/actual" | tr -d ' ')"

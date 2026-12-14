@@ -62,7 +62,7 @@ The service container:
   capabilities and `no_new_privs=1`;
 - has no userspace process accepting network connections after startup,
   apart from Docker's embedded DNS resolver for the namespace at `127.0.0.11`,
-  which a tunnel peer cannot address; and
+  which a tunnel peer cannot reach; and
 - bounds PIDs and rotates Docker logs.
 
 It has exactly one Docker interface, `outer0`, with the fixed address
@@ -109,10 +109,27 @@ reach any address Docker and the host route normally, including the home LAN;
 no arbitrary IP denylist is hidden in the ruleset.
 
 Docker also keeps its own iptables-nft `ip nat` table in the namespace for the
-embedded DNS resolver of user-defined networks. Every rule in it matches only
-traffic to or from `127.0.0.11`, an address a tunnel peer cannot send to;
-`audit-host.sh` fails if that table ever holds any other rule. The two project
-tables must equal the reviewed `tests/expected-ruleset.txt` exactly.
+embedded DNS resolver of user-defined networks. It has base chains only on the
+`output` and `postrouting` hooks, and every rule in it matches only traffic to
+or from `127.0.0.11`. A peer's packets to `127.0.0.11` are dropped by the
+kernel as martians, so peers cannot reach it. `audit-host.sh` compares that
+table exactly with a reviewed listing after masking only the resolver's two
+random source ports and the packet counters, so any other hook, chain, rule,
+or verdict fails the audit. The two project tables must equal the reviewed
+`tests/expected-ruleset.txt` exactly.
+
+`tests/expected-ruleset.txt` is `nft list` output in the pinned nftables
+version's own format, not a copy of `container/vpn.nft`. Any refresh of the
+nftables pin, and any edit to `container/vpn.nft`, must regenerate it and
+re-review it line by line. Forgetting fails safely: the boot test prints the
+difference and fails, and `deploy.sh` stops there before it replaces the
+running container. The listing holds no counters. Adding `counter` statements
+would make it change with traffic, so both exact comparisons, in
+`tests/boot.sh` and `audit-host.sh`, would first have to mask the counter
+values. The reviewed Docker table listing in `audit-host.sh` likewise depends
+on the pinned nftables and on the host's Docker and iptables-nft; a change to
+any of them fails the audit until the new table is reviewed and the listing
+updated.
 
 ## Reproducible dependency boundary
 
@@ -139,8 +156,10 @@ repository or execute a network-fetched source tree during the build.
 
 Pinning means the image receives no security fix by itself: refresh the base
 digest and every APK revision, then redeploy, when Alpine publishes fixes for
-any pinned package. The runtime packages parse only local startup input, but
-they are kept current all the same.
+any pinned package. A new nftables revision also means regenerating the
+reviewed ruleset listing, as described under the namespace firewall. The
+runtime packages parse only local startup input, but they are kept current all
+the same.
 
 The data plane deliberately follows the host's in-tree kernel rather than
 freezing an out-of-tree module. The operator remains responsible for timely
