@@ -24,7 +24,6 @@ for client_name in "$@"; do
     seen_clients="$seen_clients$client_name "
 done
 
-validate_haggai_environment
 ensure_private_dirs
 "$project_dir/tests/static.sh"
 [ ! -e "$secrets_dir/server.key" ] || \
@@ -33,7 +32,7 @@ ensure_private_dirs
 # The endpoint is a required input, then becomes ignored local deployment state.
 persist_endpoint_host "$endpoint"
 build_images
-"$project_dir/tests/network-policy.sh"
+"$project_dir/tests/boot.sh"
 
 server_private="$(tool wg genkey)"
 server_public="$(printf '%s\n' "$server_private" | tool_stdin wg pubkey)"

@@ -16,19 +16,19 @@ done
 docker compose --project-directory "$project_dir" \
     --file "$project_dir/compose.yaml" config --quiet
 
-if rg -n '(^|[^[:alpha:]])(latest|privileged:[[:space:]]*true|network_mode:[[:space:]]*host|pid:[[:space:]]*host|SYS_ADMIN|/var/run/docker.sock|/run/docker.sock)' \
+if grep -En '(^|[^[:alpha:]])(latest|privileged:[[:space:]]*true|network_mode:[[:space:]]*host|pid:[[:space:]]*host|SYS_ADMIN|/var/run/docker.sock|/run/docker.sock)' \
     Dockerfile compose.yaml; then
     printf 'forbidden mutable or host-privileged construct found\n' >&2
     exit 1
 fi
 
-if rg -n '^(ARG|ENV)[[:space:]]' Dockerfile; then
+if grep -En '^(ARG|ENV)[[:space:]]' Dockerfile; then
     printf 'Dockerfile input override found; release inputs must be literal and reviewed\n' >&2
     exit 1
 fi
 
 grep -Fqx '# syntax=docker/dockerfile:1.8@sha256:e87caa74dcb7d46cd820352bfea12591f3dba3ddc4285e19c7dcd13359f7cefd' Dockerfile
-grep -Fq 'FROM alpine:3.24.1@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b AS patched-base' Dockerfile
+grep -Fq 'FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS patched-base' Dockerfile
 
 unpinned_apks="$(awk '
     /^RUN apk add / { in_apk = 1 }
@@ -59,21 +59,25 @@ printf '%s\n' "$compose_rendered" | grep -Fq 'host_ip: 0.0.0.0'
 printf '%s\n' "$compose_rendered" | grep -Fq 'protocol: udp'
 printf '%s\n' "$compose_rendered" | grep -Fq 'read_only: true'
 printf '%s\n' "$compose_rendered" | grep -Fq 'no-new-privileges:true'
-printf '%s\n' "$compose_rendered" | grep -Fq 'network_mode: container:haggai_computer'
 printf '%s\n' "$compose_rendered" | grep -Fq 'interface_name: outer0'
-printf '%s\n' "$compose_rendered" | grep -Fq 'net.ipv4.conf.eth0.route_localnet: "1"'
-printf '%s\n' "$compose_rendered" | grep -Fq 'condition: service_started'
-printf '%s\n' "$compose_rendered" | grep -Fq 'required: true'
-grep -Fq 'haggai-loopback: 172.30.77.3' compose.yaml
-grep -Fq 'haggai-ethernet: 172.30.77.4' compose.yaml
-grep -Fq -- '--driver-opt com.docker.network.endpoint.ifname=haggai0' scripts/common.sh
-grep -Fq -- '--gw-priority -1' scripts/common.sh
-grep -Fq 'ip daddr 172.30.77.3' container/vpn.nft
-grep -Fq 'ip daddr 172.30.77.4' container/vpn.nft
-grep -Fq 'dnat to 127.0.0.1' container/haggai-network.nft
-grep -Fq 'dnat to $haggai_eth0' container/haggai-network.nft
-grep -Fq 'COPY --chmod=0755 container/haggai-network-entrypoint.sh' Dockerfile
-grep -Fq 'COPY --chmod=0444 container/haggai-network.nft' Dockerfile
+[ "$(docker compose --project-directory "$project_dir" --file compose.yaml config --services)" = vpn ] || {
+    printf 'the default Compose profile must contain exactly the vpn service\n' >&2
+    exit 1
+}
+if grep -Eq 'dnat|snat|redirect' container/vpn.nft; then
+    printf 'the VPN firewall must not translate destinations; egress masquerade only\n' >&2
+    exit 1
+fi
+grep -Fq 'oifname "outer0" ip saddr 10.77.0.0/24 masquerade' container/vpn.nft
+
+# The VPN is self-contained: no companion container, borrowed network
+# namespace, extra Docker attachment, reserved transit address, or raw-socket
+# capability may return.
+if git grep -n -i -e haggai -e NET_RAW -e route_localnet -e '169\.254\.' \
+    -e '172\.30\.77\.[3-7]' -- . ':!tests/static.sh'; then
+    printf 'a removed integration or its capability/address reappeared\n' >&2
+    exit 1
+fi
 
 (cd vendor/wireguard-tools && sha256sum --check CHECKSUMS.sha256)
 
@@ -117,7 +121,7 @@ if [ -f config/endpoint ]; then
     done
 fi
 
-if rg -n 'WG_CONFIG|\$\{[^}]*:-[^}]*\}' container compose.yaml; then
+if grep -rEn 'WG_CONFIG|\$\{[^}]*:-[^}]*\}' container compose.yaml; then
     printf 'runtime fallback or environment-selected server configuration found\n' >&2
     exit 1
 fi
