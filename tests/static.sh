@@ -4,6 +4,23 @@ set -eu
 project_dir="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$project_dir"
 
+# Run a search that must find nothing. A match fails, and so does any other
+# exit status, so a missing or broken search tool can never pass silently.
+must_not_match() {
+    description="$1"
+    shift
+    if "$@"; then
+        printf '%s\n' "$description" >&2
+        exit 1
+    else
+        status=$?
+    fi
+    [ "$status" -eq 1 ] || {
+        printf 'search failed with exit status %s: %s\n' "$status" "$1" >&2
+        exit 1
+    }
+}
+
 for script in container/*.sh scripts/*.sh tests/*.sh; do
     sh -n "$script"
 done
@@ -16,16 +33,12 @@ done
 docker compose --project-directory "$project_dir" \
     --file "$project_dir/compose.yaml" config --quiet
 
-if grep -En '(^|[^[:alpha:]])(latest|privileged:[[:space:]]*true|network_mode:[[:space:]]*host|pid:[[:space:]]*host|SYS_ADMIN|/var/run/docker.sock|/run/docker.sock)' \
-    Dockerfile compose.yaml; then
-    printf 'forbidden mutable or host-privileged construct found\n' >&2
-    exit 1
-fi
+must_not_match 'forbidden mutable or host-privileged construct found' \
+    grep -En '(^|[^[:alpha:]])(latest|privileged:[[:space:]]*true|network_mode:[[:space:]]*host|pid:[[:space:]]*host|SYS_ADMIN|/var/run/docker.sock|/run/docker.sock)' \
+    Dockerfile compose.yaml
 
-if grep -En '^(ARG|ENV)[[:space:]]' Dockerfile; then
-    printf 'Dockerfile input override found; release inputs must be literal and reviewed\n' >&2
-    exit 1
-fi
+must_not_match 'Dockerfile input override found; release inputs must be literal and reviewed' \
+    grep -En '^(ARG|ENV)[[:space:]]' Dockerfile
 
 grep -Fqx '# syntax=docker/dockerfile:1.8@sha256:e87caa74dcb7d46cd820352bfea12591f3dba3ddc4285e19c7dcd13359f7cefd' Dockerfile
 grep -Fq 'FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS patched-base' Dockerfile
@@ -64,20 +77,16 @@ printf '%s\n' "$compose_rendered" | grep -Fq 'interface_name: outer0'
     printf 'the default Compose profile must contain exactly the vpn service\n' >&2
     exit 1
 }
-if grep -Eq 'dnat|snat|redirect' container/vpn.nft; then
-    printf 'the VPN firewall must not translate destinations; egress masquerade only\n' >&2
-    exit 1
-fi
+must_not_match 'the VPN firewall must not translate destinations; egress masquerade only' \
+    grep -En 'dnat|snat|redirect' container/vpn.nft
 grep -Fq 'oifname "outer0" ip saddr 10.77.0.0/24 masquerade' container/vpn.nft
 
 # The VPN is self-contained: no companion container, borrowed network
 # namespace, extra Docker attachment, reserved transit address, or raw-socket
 # capability may return.
-if git grep -n -i -e haggai -e NET_RAW -e route_localnet -e '169\.254\.' \
-    -e '172\.30\.77\.[3-7]' -- . ':!tests/static.sh'; then
-    printf 'a removed integration or its capability/address reappeared\n' >&2
-    exit 1
-fi
+must_not_match 'a removed integration or its capability/address reappeared' \
+    git grep -n -i -e haggai -e NET_RAW -e route_localnet -e '169\.254\.' \
+    -e '172\.30\.77\.[3-7]' -- . ':!tests/static.sh'
 
 (cd vendor/wireguard-tools && sha256sum --check CHECKSUMS.sha256)
 
@@ -87,12 +96,13 @@ git check-ignore --quiet secrets/server.key
 git check-ignore --quiet clients/android.conf
 git check-ignore --quiet revoked/example.client.conf
 
-if git ls-files --error-unmatch \
-    config/endpoint config/public-listeners.tsv secrets/server.key \
-    clients/android.conf clients/ios.conf >/dev/null 2>&1; then
-    printf 'deployment-local endpoint, inventory, or credential is tracked\n' >&2
+tracked_local_state="$(git ls-files -- config/endpoint config/public-listeners.tsv \
+    'secrets/*' 'clients/*' 'revoked/*' | grep -Ev '/[.]gitkeep$' || true)"
+[ -z "$tracked_local_state" ] || {
+    printf 'deployment-local endpoint, inventory, or credential is tracked:\n%s\n' \
+        "$tracked_local_state" >&2
     exit 1
-fi
+}
 
 if ./scripts/init.sh >/dev/null 2>&1; then
     printf 'initialization accepted a missing required endpoint argument\n' >&2
@@ -106,25 +116,21 @@ fi
 
 if [ -f config/endpoint ]; then
     deployment_endpoint="$(sed -n '1p' config/endpoint)"
-    if [ -n "$deployment_endpoint" ] && git grep -Fn -- "$deployment_endpoint"; then
-        printf 'the local deployment endpoint appears in tracked content\n' >&2
-        exit 1
+    if [ -n "$deployment_endpoint" ]; then
+        must_not_match 'the local deployment endpoint appears in tracked content' \
+            git grep -Fn -- "$deployment_endpoint"
     fi
 
     resolved_addresses="$(getent ahostsv4 "$deployment_endpoint" 2>/dev/null | \
         awk '{ print $1 }' | LC_ALL=C sort -u || true)"
     for resolved_address in $resolved_addresses; do
-        if git grep -Fn -- "$resolved_address"; then
-            printf 'the endpoint resolved address appears in tracked content\n' >&2
-            exit 1
-        fi
+        must_not_match 'the endpoint resolved address appears in tracked content' \
+            git grep -Fn -- "$resolved_address"
     done
 fi
 
-if grep -rEn 'WG_CONFIG|\$\{[^}]*:-[^}]*\}' container compose.yaml; then
-    printf 'runtime fallback or environment-selected server configuration found\n' >&2
-    exit 1
-fi
+must_not_match 'runtime fallback or environment-selected server configuration found' \
+    grep -rEn 'WG_CONFIG|\$\{[^}]*:-[^}]*\}' container compose.yaml
 
 for directory in secrets secrets/peers clients revoked; do
     [ "$(stat -c '%a' "$directory")" = 700 ] || {

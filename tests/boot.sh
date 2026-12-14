@@ -26,7 +26,7 @@ done
 temporary_dir="$(mktemp -d "${TMPDIR:-/tmp}/mobile-wireguard-boot.XXXXXX")"
 cleanup() {
     docker rm -f "$service" "$harness" >/dev/null 2>&1 || true
-    rm -f -- "$temporary_dir/wg0.conf"
+    rm -f -- "$temporary_dir/wg0.conf" "$temporary_dir/ruleset"
     rmdir -- "$temporary_dir" 2>/dev/null || true
 }
 trap cleanup EXIT HUP INT TERM
@@ -129,25 +129,11 @@ printf '%s\n' "$pid1_policy" | grep -Fx 'bounding=00000000000010c4' >/dev/null |
 
 [ "$(docker exec "$service" nft list tables | LC_ALL=C sort | tr '\n' ' ')" = 'table inet vpn_filter table ip vpn_nat ' ] || \
     fail "the namespace must contain exactly the two project nftables tables"
-filter_rules="$(docker exec "$service" nft list table inet vpn_filter)"
-[ "$(printf '%s\n' "$filter_rules" | grep -Fc 'policy drop;')" -eq 2 ] || \
-    fail "input and forward must both default to drop"
-[ "$(printf '%s\n' "$filter_rules" | grep -Fc 'iifname "outer0" udp dport 443 accept')" -eq 1 ] || \
-    fail "the firewall does not expose exactly UDP/443"
-if printf '%s\n' "$filter_rules" | grep -Eq 'tcp dport|tcp sport'; then
-    fail "the firewall unexpectedly accepts TCP"
-fi
-[ "$(printf '%s\n' "$filter_rules" | grep -Fc 'oifname')" -eq 2 ] || \
-    fail "the firewall must contain exactly the two egress forwarding rules"
-printf '%s\n' "$filter_rules" | grep -F 'iifname "wg0" oifname "outer0" ip saddr 10.77.0.0/24 accept' >/dev/null || \
-    fail "the tunnel-to-egress forwarding rule is missing"
-printf '%s\n' "$filter_rules" | grep -F 'iifname "outer0" oifname "wg0" ip daddr 10.77.0.0/24 ct state established,related accept' >/dev/null || \
-    fail "the established-reply forwarding rule is missing"
-nat_rules="$(docker exec "$service" nft list table ip vpn_nat)"
-printf '%s\n' "$nat_rules" | grep -F 'oifname "outer0" ip saddr 10.77.0.0/24 masquerade' >/dev/null || \
-    fail "the egress masquerade is missing"
-if printf '%s\n' "$nat_rules" | grep -Eq 'dnat|snat|redirect'; then
-    fail "the NAT table must contain only the egress masquerade"
-fi
+# The live ruleset must equal the reviewed copy exactly: any extra accept,
+# forward, or translation rule changes the listing and fails the test.
+docker exec "$service" sh -c 'nft list table inet vpn_filter; nft list table ip vpn_nat' \
+    > "$temporary_dir/ruleset"
+diff -u "$project_dir/tests/expected-ruleset.txt" "$temporary_dir/ruleset" >&2 || \
+    fail "the loaded firewall differs from tests/expected-ruleset.txt"
 
-printf 'Boot test passed: UDP/443 only, egress-only forwarding, PID 1 nobody with zero capabilities.\n'
+printf 'Boot test passed: the reviewed ruleset exactly, UDP/443, PID 1 nobody with zero capabilities.\n'

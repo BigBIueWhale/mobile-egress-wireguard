@@ -60,7 +60,9 @@ The service container:
   `wg0`, reads the one configuration, and drops its identity;
 - runs steady-state PID 1 as UID/GID 65534 with zero permitted/effective
   capabilities and `no_new_privs=1`;
-- has no userspace process accepting network connections after startup; and
+- has no userspace process accepting network connections after startup,
+  apart from Docker's embedded DNS resolver for the namespace at `127.0.0.11`,
+  which a tunnel peer cannot address; and
 - bounds PIDs and rotates Docker logs.
 
 It has exactly one Docker interface, `outer0`, with the fixed address
@@ -107,9 +109,10 @@ reach any address Docker and the host route normally, including the home LAN;
 no arbitrary IP denylist is hidden in the ruleset.
 
 Docker also keeps its own iptables-nft `ip nat` table in the namespace for the
-embedded DNS resolver of user-defined networks. It hooks only locally generated
-packets addressed to `127.0.0.11`, so tunnel traffic never traverses it;
-`audit-host.sh` fails if that table ever holds any other rule.
+embedded DNS resolver of user-defined networks. Every rule in it matches only
+traffic to or from `127.0.0.11`, an address a tunnel peer cannot send to;
+`audit-host.sh` fails if that table ever holds any other rule. The two project
+tables must equal the reviewed `tests/expected-ruleset.txt` exactly.
 
 ## Reproducible dependency boundary
 

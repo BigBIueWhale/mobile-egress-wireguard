@@ -133,8 +133,11 @@ well.
 
 `boot.sh` starts the runtime image with the service's exact capabilities and
 mounts inside a disposable namespace that has no Docker network and a
-throw-away key. It proves the firewall exposes only UDP/443, that forwarding
-is egress-only, and that PID 1 settles as UID/GID 65534 with zero capabilities.
+throw-away key. It requires the loaded firewall to equal the reviewed listing
+in `tests/expected-ruleset.txt` exactly, the WireGuard socket to be UDP/443,
+and PID 1 to settle as UID/GID 65534 with zero capabilities. It sends no
+traffic: forwarding and NAT are proven by the exact ruleset, not exercised.
+`audit-host.sh` makes the same exact comparison against the live container.
 
 `deploy.sh` is the update path for an initialized installation. It builds the
 pinned images, runs the boot test, derives the expected WireGuard public key
@@ -142,6 +145,12 @@ from the existing ignored `secrets/server.conf`, and recreates this Compose
 project together with its egress network. It then proves the configuration
 digest and public key are unchanged. Existing clients therefore keep working
 with the same server identity.
+
+Deployment replaces the running container, and there is no previous image to
+roll back to. Run it from a session that does not depend on the tunnel, then
+confirm on a real device: a fresh handshake in `status.sh`, and the device
+reaching both the Internet and a LAN host through the tunnel. Long-lived TCP
+sessions through the tunnel may need to reconnect.
 
 `teardown.sh` removes the Compose project: the container, its namespace-local
 WireGuard interface and firewall, the published socket, and the egress network.

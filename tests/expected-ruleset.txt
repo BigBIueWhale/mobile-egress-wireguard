@@ -1,0 +1,27 @@
+table inet vpn_filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state invalid drop
+		iifname "lo" accept
+		iifname "outer0" udp dport 443 accept
+		iifname "outer0" ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+		iifname "wg0" ip saddr 10.77.0.0/24 icmp type echo-request accept
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ct state invalid drop
+		iifname "wg0" oifname "outer0" ip saddr 10.77.0.0/24 accept
+		iifname "outer0" oifname "wg0" ip daddr 10.77.0.0/24 ct state established,related accept
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}
+table ip vpn_nat {
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "outer0" ip saddr 10.77.0.0/24 masquerade
+	}
+}

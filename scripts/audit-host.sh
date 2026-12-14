@@ -14,7 +14,7 @@ esac
 
 temporary_dir="$(mktemp -d "${TMPDIR:-/tmp}/mobile-wireguard-audit.XXXXXX")"
 cleanup() {
-    rm -f -- "$temporary_dir/actual" "$temporary_dir/expected"
+    rm -f -- "$temporary_dir/actual" "$temporary_dir/expected" "$temporary_dir/ruleset"
     rmdir -- "$temporary_dir"
 }
 trap cleanup EXIT HUP INT TERM
@@ -92,7 +92,9 @@ container_id="$(running_container_id)"
   "$(docker image inspect --format '{{.Id}}' "$runtime_image")" ] || \
     die "the running VPN container does not use the locally pinned image"
 
-project_containers="$(docker ps --all --filter label=com.docker.compose.project=mobile-wireguard --format '{{.Names}}' | LC_ALL=C sort)"
+# Images built by Compose carry the project labels too, so count only the
+# containers Compose itself created (one-off and ad-hoc runs are excluded).
+project_containers="$(docker ps --all --filter label=com.docker.compose.project=mobile-wireguard --filter label=com.docker.compose.oneoff=False --format '{{.Names}}' | LC_ALL=C sort)"
 [ "$project_containers" = mobile-wireguard ] || \
     die "the Compose project must contain exactly the VPN container: $(printf '%s' "$project_containers" | tr '\n' ' ')"
 
@@ -139,30 +141,19 @@ printf '%s\n' "$pid1_policy" | grep -Fx 'no-new-privs=1' >/dev/null
 [ "$(docker exec "$container_id" wg show wg0 listen-port)" = 443 ] || \
     die "WireGuard is not listening on its one configured port"
 
-filter_rules="$(docker exec "$container_id" nft list table inet vpn_filter)"
-[ "$(printf '%s\n' "$filter_rules" | grep -Fc 'policy drop;')" -eq 2 ] || \
-    die "the namespace firewall must have exactly two default-drop policies"
-[ "$(printf '%s\n' "$filter_rules" | grep -Fc 'iifname "outer0" udp dport 443 accept')" -eq 1 ] || \
-    die "the namespace firewall does not expose exactly UDP/443"
-if printf '%s\n' "$filter_rules" | grep -Eq 'tcp dport|tcp sport'; then
-    die "the namespace firewall unexpectedly accepts TCP"
-fi
-[ "$(printf '%s\n' "$filter_rules" | grep -Fc 'oifname')" -eq 2 ] || \
-    die "the namespace firewall must have exactly two forwarding rules"
-printf '%s\n' "$filter_rules" | grep -F 'iifname "wg0" oifname "outer0" ip saddr 10.77.0.0/24 accept' >/dev/null
-printf '%s\n' "$filter_rules" | grep -F 'iifname "outer0" oifname "wg0" ip daddr 10.77.0.0/24 ct state' >/dev/null
+docker exec "$container_id" sh -c 'nft list table inet vpn_filter; nft list table ip vpn_nat' \
+    > "$temporary_dir/ruleset"
+diff -u "$project_dir/tests/expected-ruleset.txt" "$temporary_dir/ruleset" || \
+    die "the live firewall differs from the reviewed tests/expected-ruleset.txt"
 
-nat_rules="$(docker exec "$container_id" nft list table ip vpn_nat)"
-printf '%s\n' "$nat_rules" | grep -F 'oifname "outer0" ip saddr 10.77.0.0/24 masquerade' >/dev/null
-if printf '%s\n' "$nat_rules" | grep -Eq 'dnat|snat|redirect'; then
-    die "the namespace NAT table must contain only the egress masquerade"
-fi
 # Besides the two project tables, Docker keeps its own iptables-nft "ip nat"
-# table for the embedded DNS resolver of user-defined networks. It hooks only
-# locally generated packets, and every rule in it must concern 127.0.0.11.
+# table for the embedded DNS resolver of user-defined networks. Every rule in
+# it must concern 127.0.0.11, an address no tunnel peer can send to.
 [ "$(docker exec "$container_id" nft list tables | LC_ALL=C sort | tr '\n' ' ')" = 'table inet vpn_filter table ip nat table ip vpn_nat ' ] || \
     die "the VPN namespace must contain exactly the two project tables and Docker's DNS table"
-if docker exec "$container_id" nft list table ip nat | \
+docker_nat="$(docker exec "$container_id" nft list table ip nat)"
+[ -n "$docker_nat" ] || die "could not read Docker's namespace NAT table"
+if printf '%s\n' "$docker_nat" | \
     grep -E 'xt target|jump|dnat|snat|masquerade|redirect' | grep -Fv '127.0.0.11' | grep -q .; then
     die "Docker's namespace NAT table contains a rule beyond the embedded DNS resolver"
 fi
